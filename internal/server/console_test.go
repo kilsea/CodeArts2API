@@ -547,3 +547,40 @@ func TestConsoleSameOriginOnly(t *testing.T) {
 		}
 	}
 }
+
+// --- 函数引用完整性 ---
+
+// TestConsoleNoDanglingFunctionRefs 抓「调用了脚本里并不存在的函数」。
+//
+// 回归背景：把 sessionStorage 里的密码改成服务端会话 cookie 时，删掉了
+// loadPw / storePw / clearStoredPw，但设置页保存密码与清除密码的两处
+// 仍然在调用它们 —— 语法完全合法（JS 运行期才报错），go 那一侧也编译通过，
+// 结果是「在设置里改管理密码 -> ReferenceError -> 按钮像死了一样」。
+// 这类缺陷静态检查能抓，不必等人在浏览器里点出来。
+func TestConsoleNoDanglingFunctionRefs(t *testing.T) {
+	js := string(consoleJS)
+
+	// 收集直接调用形式的标识符：name(
+	called := map[string]bool{}
+	for _, m := range regexp.MustCompile(`\b([A-Za-z_$][\w$]*)\s*\(`).FindAllStringSubmatch(js, -1) {
+		called[m[1]] = true
+	}
+
+	// 已声明的函数：function name( / var name = function / name = function
+	declared := map[string]bool{}
+	for _, m := range regexp.MustCompile(`function\s+([A-Za-z_$][\w$]*)\s*\(`).FindAllStringSubmatch(js, -1) {
+		declared[m[1]] = true
+	}
+	for _, m := range regexp.MustCompile(`(?:var|let|const)\s+([A-Za-z_$][\w$]*)\s*=\s*function`).FindAllStringSubmatch(js, -1) {
+		declared[m[1]] = true
+	}
+
+	// 这些是被删掉的旧实现，留一条明确的黑名单：万一将来又被写回来，
+	// 说明有人想重新把明文密码塞进浏览器存储。
+	for _, gone := range []string{"loadPw", "storePw", "clearStoredPw"} {
+		if called[gone] || declared[gone] {
+			t.Errorf("console.js 仍在引用已移除的 %s：管理密码不再写入浏览器存储，"+
+				"应改用 /admin/api/login 换取会话", gone)
+		}
+	}
+}

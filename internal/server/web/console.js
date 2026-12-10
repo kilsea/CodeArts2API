@@ -2013,7 +2013,14 @@
       toast("设置已保存", "ok");
       clearSettingsDirty();
       renderSettings(r.settings || {});
-      if (np !== "") { storePw(np); $("#pw").value = np; }
+      // 改密码会让服务端作废全部会话（正确行为），所以这里不能假装还登录着：
+      // 用刚设的新密码立刻换一枚新会话，避免用户保存完就被踢出控制台。
+      if (np !== "") {
+        return api("/admin/api/login", {method:"POST", body:{password: np}})
+          .then(function(){ authed = true; return syncAuthInfo(); })
+          .catch(function(){ return syncAuthInfo(); })
+          .then(function(){ return refresh(); });
+      }
       return refresh();
     }).catch(function(e){ toast("保存失败：" + e.message, "err"); });
   });
@@ -2021,12 +2028,16 @@
     if (!confirm("确定清除管理密码？\n清除后管理接口仅允许本机直连访问，反向代理 / 容器场景将无法再打开控制台。")) return;
     return api("/admin/api/settings", {method:"POST", body:{clear_admin_password:true}}).then(function(r){
       $("#sPw").value = "";
-      clearStoredPw();
       $("#pw").value = "";
-      toast("管理密码已清除", "ok");
-      clearSettingsDirty();
-      renderSettings(r.settings || {});
-      return refresh();
+      // 清除密码会让服务端作废全部会话；清掉本地状态并让页面如实反映
+      // 「现在没有密码了」——否则锁图标会停在「已登录」误导人。
+      authed = false;
+      return syncAuthInfo().then(function(){
+        toast("管理密码已清除", "ok");
+        clearSettingsDirty();
+        renderSettings(r.settings || {});
+        return refresh();
+      });
     }).catch(function(e){ toast("清除失败：" + e.message, "err"); });
   });
   $("#logLimit").onchange = function(){ refreshLogs(); };
