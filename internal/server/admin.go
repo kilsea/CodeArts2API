@@ -518,7 +518,12 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// 密码变更必须让全部已有会话失效：否则「改了密码」这件事只是摆设，
+	// 之前那台机器上的 cookie 还能继续操作管理接口。
+	// 清除密码同理 —— 鉴权退回本机直连，旧 cookie 不该再有特权。
+	var passwordChanged bool
 	s.Store.UpdateSettings(func(st *store.Settings) {
+		before := st.AdminPassword
 		if body.ModelAliases != nil {
 			st.ModelAliases = body.ModelAliases
 		}
@@ -567,6 +572,7 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 				st.AdminPassword = v
 			}
 		}
+		passwordChanged = st.AdminPassword != before
 
 		setIf(&st.WebSearchEnabled, body.WebSearchEnabled)
 		setIf(&st.WebSearchProvider, body.WebSearchProvider)
@@ -586,6 +592,9 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	})
+	if passwordChanged {
+		s.Store.ClearAdminSessions()
+	}
 	s.persist()
 	// 身份头变更后重建上游客户端
 	s.ApplyIdentity()

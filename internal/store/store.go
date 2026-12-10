@@ -3,6 +3,8 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -195,6 +197,26 @@ type State struct {
 	// 只存聚合值，不存单条请求：趋势图需要的是「今天花了多少」，
 	// 而逐条记录会让状态文件无上限增长。
 	Usage []UsageRow `json:"usage,omitempty"`
+	// AdminSessions 是控制台的登录会话（只存令牌摘要，见 AdminSession）。
+	//
+	// 落盘是刻意的：会话只放内存的话，进程一重启（升级、崩溃、重启服务）
+	// 所有人就又被踢回登录页 —— 那和「关掉浏览器要重输密码」是同一个毛病。
+	// 新增字段带 omitempty，旧状态文件能直接加载（无需升版本）。
+	AdminSessions []AdminSession `json:"admin_sessions,omitempty"`
+}
+
+// AdminSessionLimit 限制同时有效的控制台登录会话数。
+//
+// 反复登录不该让状态文件无上限增长；超限时丢最旧的那条。
+const AdminSessionLimit = 20
+
+// AdminSession 是一条控制台登录会话。
+//
+// Hash 是登录令牌的 SHA-256 摘要 —— 状态文件里含 refresh_token，
+// 万一泄露，只拿到摘要也无法反推出可用的 cookie 值。
+type AdminSession struct {
+	Hash      string `json:"hash"`
+	CreatedAt int64  `json:"created_at"`
 }
 
 // Store 是带锁的状态容器。
@@ -1186,6 +1208,88 @@ func (s *Store) UpdateSettings(fn func(*Settings)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fn(&s.st.Settings)
+}
+
+// --- 控制台登录会话 ---
+
+// HashToken 返回令牌的 SHA-256 十六进制摘要。
+//
+// 状态文件里只放摘要：明文令牌等价于管理权限，和 refresh_token 一样
+// 不该以可直接使用的形式落盘。
+func HashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// AddAdminSession 记录一条新会话并返回应写进 cookie 的明文令牌。
+//
+// 令牌在这里生成，调用方拿不到可控输入 —— 客户端无法「指定」自己的令牌。
+func (s *Store) AddAdminSession() string {
+	token := codearts.RandomHex(32)
+	h := HashToken(token)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.st.AdminSessions = append(s.st.AdminSessions, AdminSession{
+		Hash:      h,
+		CreatedAt: time.Now().Unix(),
+	})
+	// 超限时丢最旧的：登录次数不该让状态文件无限增长。
+	if n := len(s.st.AdminSessions); n > AdminSessionLimit {
+		s.st.AdminSessions = append([]AdminSession(nil), s.st.AdminSessions[n-AdminSessionLimit:]...)
+	}
+	return token
+}
+
+// ValidAdminSession 报告令牌对应的会话是否存在。
+//
+// 只要管理密码被改过或清除，调用方会先 ClearAdminSessions ——
+// 因此「不过期」不等于「永久后门」：旧令牌随时可以整体作废。
+func (s *Store) ValidAdminSession(token string) bool {
+	if token == "" {
+		return false
+	}
+	h := HashToken(token)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, se := range s.st.AdminSessions {
+		if se.Hash == h {
+			return true
+		}
+	}
+	return false
+}
+
+// ClearAdminSessions 作废全部会话，返回是否有过会话。
+func (s *Store) ClearAdminSessions() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	had := len(s.st.AdminSessions) > 0
+	s.st.AdminSessions = nil
+	return had
+}
+
+// DropAdminSession 作废单条会话（退出登录只影响当前浏览器）。
+func (s *Store) DropAdminSession(token string) bool {
+	if token == "" {
+		return false
+	}
+	h := HashToken(token)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, se := range s.st.AdminSessions {
+		if se.Hash == h {
+			s.st.AdminSessions = append(s.st.AdminSessions[:i], s.st.AdminSessions[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// HasAdminSession 报告是否还有任何有效会话。
+func (s *Store) HasAdminSession() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.st.AdminSessions) > 0
 }
 
 // Stats 返回统计快照。

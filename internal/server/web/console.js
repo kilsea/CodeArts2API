@@ -23,39 +23,43 @@
   }
   function pw(){ return $("#pw").value.trim(); }
 
-  // 管理密码只放内存 + sessionStorage（当前标签页），绝不再写 localStorage：
-  // 明文密码落在 Local Storage 里，任何同源脚本或本机进程都能直接读走，
-  // 而它等价于「导出完整登录态」的权限。
-  var PW_KEY = "codearts2api_pw";
-  var pwMigrated = false;
-  function loadPw(){
-    var v = "";
+  // 管理密码只在内存里留存一次（用于换取会话 cookie），**绝不落盘**：
+  // 明文密码落在 Local Storage / Session Storage 里，任何同源脚本或本机
+  // 进程都能直接读走，而它等价于「导出完整登录态」的权限。
+  //
+  // 会话持久化改由服务端下发 HttpOnly cookie 承担（见 /admin/api/login）：
+  // 脚本读不到它，关掉浏览器再回来也不用重输密码。这也是这个页面
+  // 以前「关了会话就要重新输密码」的修法 —— sessionStorage 会随标签页
+  // 一起消失，而服务端当时根本没有可持久化的登录态。
+  var LEGACY_PW_KEY = "codearts2api_pw";
+  var pwLegacyCleared = false;
+  function clearLegacyPw(){
     try {
-      if (localStorage.getItem(PW_KEY) !== null) {
-        localStorage.removeItem(PW_KEY);
-        pwMigrated = true;
+      if (localStorage.getItem(LEGACY_PW_KEY) !== null) {
+        localStorage.removeItem(LEGACY_PW_KEY);
+        pwLegacyCleared = true;
       }
-      v = sessionStorage.getItem(PW_KEY) || "";
-    } catch(e){}
-    return v;
-  }
-  function storePw(v){
-    try {
-      if (v) sessionStorage.setItem(PW_KEY, v);
-      else sessionStorage.removeItem(PW_KEY);
+      // sessionStorage 里的旧值同样清掉：它已经没用了，留着只是风险。
+      if (sessionStorage.getItem(LEGACY_PW_KEY) !== null) {
+        sessionStorage.removeItem(LEGACY_PW_KEY);
+        pwLegacyCleared = true;
+      }
     } catch(e){}
   }
-  function clearStoredPw(){
-    try { localStorage.removeItem(PW_KEY); sessionStorage.removeItem(PW_KEY); } catch(e){}
-  }
+
+  // authed 表示「服务端已认得这个浏览器」：要么已登录（cookie 有效），
+  // 要么根本没设密码（本机直连兜底）。它决定顶栏锁图标显示什么。
+  var authed = false;
 
   function api(path, opts){
     opts = opts || {};
     var h = { "Content-Type":"application/json" };
-    if (pw()) h["X-Admin-Password"] = pw();
     return fetch(path, {
       method: opts.method || "GET",
       headers: h,
+      // 会话 cookie 走 HttpOnly，浏览器自动带上；同源请求默认就会携带，
+      // 显式写出来是为了让「这里依赖 cookie」这件事在代码里看得见。
+      credentials: "same-origin",
       body: opts.body ? JSON.stringify(opts.body) : undefined
     }).then(function(r){
       return r.text().then(function(txt){
@@ -927,6 +931,8 @@
     opts = opts || {};
     return api("/admin/api/state").then(function(d){
       state.data = d;
+      // 拿到 200 就等于服务端认了这个浏览器（cookie 有效，或本机直连兜底）。
+      if (!authed) { authed = true; updatePwToggle(); }
       // 指纹守卫：数据没变就不重建 DOM。
       //
       // 自动刷新每 5 秒跑一次，而绝大多数轮询拿到的数据和上一次完全一样；
@@ -950,12 +956,23 @@
       // 接入页的密钥/模型可能刚变
       if ($("#tab-guide").classList.contains("on")) renderGuide();
     }).catch(function(e){
-      // 自动刷新失败不弹 toast：网络抖一下就会刷屏。
-      if (opts.silent) { $("#lastSync").textContent = "自动刷新失败"; return; }
+      // 401 说明服务端不认这个浏览器：会话 cookie 不存在、已因改密码被作废，
+      // 或者浏览器清掉了 cookie。这是正常的「未登录」，不是加载失败 ——
+      // 自动刷新时也必须提示，否则页面会一直停在旧数据上，比要求重登更让人困惑。
       if (e.status === 401) {
-        toast("需要管理密码：请在右上角输入后点「记住」\n" + e.message, "err");
-        $("#pw").focus();
-      } else if (e.status === 403) {
+        var hadAuthed = authed;
+        authed = false;
+        updatePwToggle();
+        if (hadAuthed || !opts.silent) {
+          toast("会话已失效：请在右上角重新输入管理密码登录\n" + e.message, "err");
+          $("#pw").focus();
+        }
+        $("#lastSync").textContent = "未登录";
+        return;
+      }
+      // 其它失败不弹 toast：网络抖一下就会刷屏。
+      if (opts.silent) { $("#lastSync").textContent = "自动刷新失败"; return; }
+      if (e.status === 403) {
         toast("管理接口拒绝访问：未设置密码时仅允许本机直连\n" + e.message, "err");
       } else {
         toast("加载失败：" + e.message, "err");
@@ -1561,19 +1578,37 @@
     activatePane(saved || PANE_IDS[0]);
   })();
 
+  // 「登录」= 用密码换一枚会话 cookie，密码本身随即丢掉。
   on("#savePw", function(){
-    storePw(pw());
-    updatePwToggle();
-    $("#pwPanel").classList.remove("open");
-    $("#pwToggle").setAttribute("aria-expanded", "false");
-    toast("已在本标签页记住管理密码（关闭标签页即失效）", "ok");
-    return refresh();
+    var v = pw();
+    if (!v) { toast("请先输入管理密码", "err"); return; }
+    return api("/admin/api/login", {method:"POST", body:{password: v}}).then(function(){
+      // 密码用完即弃：它已经完成使命，留在输入框里只会被误存。
+      $("#pw").value = "";
+      authed = true;
+      updatePwToggle();
+      $("#pwPanel").classList.remove("open");
+      $("#pwToggle").setAttribute("aria-expanded", "false");
+      toast("已登录，下次打开浏览器无需再输入密码", "ok");
+      return refresh();
+    }).catch(function(e){
+      $("#pw").value = "";
+      authed = false;
+      updatePwToggle();
+      toast("登录失败：" + e.message, "err");
+    });
   });
+  // 「退出」= 让服务端作废这枚会话 cookie，并让浏览器丢弃它。
   on("#forgetPw", function(){
-    clearStoredPw();
-    $("#pw").value = "";
-    updatePwToggle();
-    toast("已清除本标签页记住的管理密码", "ok");
+    return api("/admin/api/logout", {method:"POST"}).then(function(){
+      $("#pw").value = "";
+      authed = false;
+      updatePwToggle();
+      toast("已退出登录：本浏览器下次访问需要重新输入管理密码", "ok");
+      return refresh({silent:true}).catch(function(){});
+    }).catch(function(e){
+      toast("退出失败：" + e.message, "err");
+    });
   });
   // 顶栏密码框折叠：默认只露一个锁图标，点开才展开输入框。
   on("#pwToggle", function(){
@@ -1595,19 +1630,18 @@
     var btn = $("#pwToggle");
     var txt = $("#pwToggleText");
     if (!btn || !txt) return;
-    var typed = pw() !== "";
     var label, title, on;
     if (!serverHasPw) {
       // 没设密码：管理接口只靠「本机直连」兜底，不是「未解锁」。
       label = "无需密码";
       title = "未设置管理密码：管理接口仅允许本机直连；需要远程访问请到「设置 → 管理密码」配置";
       on = false;
-    } else if (typed) {
-      label = "已解锁";
-      title = "已记住管理密码（仅本标签页）";
+    } else if (authed) {
+      label = "已登录";
+      title = "已登录（会话保存在本浏览器，关闭后仍然有效；退出登录或改密码即失效）";
       on = true;
     } else {
-      label = "未解锁";
+      label = "未登录";
       title = "需要管理密码才能访问账号、密钥等接口";
       on = false;
     }
@@ -1618,9 +1652,14 @@
     var hint = $("#pwModeHint");
     if (hint) {
       hint.textContent = serverHasPw
-        ? "只在本标签页记住，关闭标签页即失效。密码等价于「导出完整登录态」的权限。"
+        ? "密码只用于换取登录会话，不会保存在本机；关闭浏览器后再次访问仍然有效，改密码或退出登录即失效。"
         : "当前没有设置管理密码，管理接口只允许本机直连访问；要远程访问，请到「设置 → 管理密码」设置一个。";
     }
+    // 已登录时不需要再输密码，把输入框换成「退出登录」。
+    var saveBtn = $("#savePw");
+    if (saveBtn) saveBtn.classList.toggle("hidden", authed);
+    var forgetBtn = $("#forgetPw");
+    if (forgetBtn) forgetBtn.textContent = authed ? "退出登录" : "取消";
   }
   on("#refresh", function(){
     var jobs = [refresh()];
@@ -2033,11 +2072,12 @@
   });
   initTheme();
 
-  var initialPw = loadPw();
-  if (initialPw) $("#pw").value = initialPw;
+  // 旧版本把管理密码明文存在 localStorage / sessionStorage 里，
+  // 启动时清掉并告知一次（密码现在只用于换会话 cookie，不再落盘）。
+  clearLegacyPw();
   updatePwToggle();
-  if (pwMigrated) {
-    toast("已清除旧版本存在 localStorage 里的明文管理密码，请重新输入一次。", "err");
+  if (pwLegacyCleared) {
+    toast("已清除旧版本保存在本机的明文管理密码；现在登录一次即可长期有效。", "err");
   }
   $("#pw").addEventListener("keydown", function(e){ if (e.key === "Enter") { $("#savePw").click(); } });
   $("#toast").addEventListener("click", function(){ this.className = "toast"; });

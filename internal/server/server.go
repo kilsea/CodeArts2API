@@ -133,6 +133,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/responses/{id}/input_items", s.withAuth(s.withRateLimit(errOpenAI, s.handleResponsesInputItems)))
 
 	// 控制台 API（统一走管理鉴权 + 同源校验）
+	//
+	// login / logout 不套 withAdminAuth：login 是「换取会话」的入口，
+	// 要求先有会话就成了死循环；logout 必须能在会话已失效时工作。
+	// 两者各自做同源校验，避免跨站替用户登录 / 登出。
+	mux.HandleFunc("/admin/api/login", s.handleAdminLogin)
+	mux.HandleFunc("/admin/api/logout", s.handleAdminLogout)
 	mux.HandleFunc("/admin/api/state", s.withAdminAuth(s.handleAdminState))
 	mux.HandleFunc("/admin/api/accounts", s.withAdminAuth(s.handleAdminAccounts))
 	mux.HandleFunc("/admin/api/keys", s.withAdminAuth(s.handleAdminKeys))
@@ -352,9 +358,15 @@ func (s *Server) ApplyRateLimit() {
 
 // withAdminAuth 保护控制台接口。
 //
-// 鉴权策略：
-//   - 已设置管理密码：必须通过 X-Admin-Password 或 Authorization: Bearer 提供；
+// 鉴权策略（三选一，任一通过即可）：
+//   - 已设置管理密码：`X-Admin-Password` / `Authorization: Bearer` 提供密码，
+//     或携带登录时换到的会话 cookie（见 handleAdminLogin）；
 //   - 未设置管理密码：仅允许**本机直连**（环回地址且未经代理转发）。
+//
+// 会话 cookie 的存在是为了解决「关掉会话就要重新输密码」：
+// 明文密码绝不落盘（那是「导出完整登录态」的权限），但登录后由服务端
+// 签发一个随机令牌（HttpOnly + SameSite=Strict），浏览器会自动带上。
+// 令牌只以 SHA-256 摘要存进状态文件，改密码 / 退出登录即整体作废。
 //
 // 另外对写操作做同源校验，阻断跨站请求伪造。
 func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -367,7 +379,9 @@ func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 		h.Set("Pragma", "no-cache")
 
 		if pw := s.Store.Settings().AdminPassword; pw != "" {
-			if !secureEqual(adminPasswordFrom(r), pw) {
+			// 会话 cookie 只在「密码仍然存在」时才有意义：
+			// 密码被清除后，鉴权应退回本机直连兜底，不能让旧 cookie 继续放行。
+			if !secureEqual(adminPasswordFrom(r), pw) && !s.validAdminSession(r) {
 				writeErr(w, http.StatusUnauthorized, "管理密码缺失或错误", "invalid_request_error")
 				return
 			}
@@ -389,6 +403,118 @@ func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// 控制台会话 cookie 的名字。
+const adminSessionCookie = "codearts2api_session"
+
+// validAdminSession 报告请求是否携带了有效的登录会话 cookie。
+func (s *Server) validAdminSession(r *http.Request) bool {
+	c, err := r.Cookie(adminSessionCookie)
+	if err != nil {
+		return false
+	}
+	return s.Store.ValidAdminSession(c.Value)
+}
+
+// setAdminSessionCookie 下发会话 cookie。
+//
+// 安全属性：
+//   - HttpOnly：同源脚本读不到，XSS 也偷不走（明文密码同理绝不交出）；
+//   - SameSite=Strict：跨站请求根本不带这个 cookie，配合 adminSameOrigin
+//     等于两道 CSRF 防线；
+//   - Path=/admin：只发给管理接口，`/v1/*` 的调用方看不到它；
+//   - MaxAge < 0 表示会话级 cookie，但这里显式给一年：用户要的是
+//     「关了浏览器回来还在」，会话级 cookie 一关浏览器就没了。
+func setAdminSessionCookie(w http.ResponseWriter, token string, secure bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     adminSessionCookie,
+		Value:    token,
+		Path:     "/admin",
+		MaxAge:   365 * 24 * 3600,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   secure,
+	})
+}
+
+// clearAdminSessionCookie 让浏览器立即丢弃会话 cookie。
+func clearAdminSessionCookie(w http.ResponseWriter, secure bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     adminSessionCookie,
+		Value:    "",
+		Path:     "/admin",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   secure,
+	})
+}
+
+// requestIsSecure 报告请求是否经 HTTPS 到达（含反向代理转发的情况）。
+//
+// 决定 cookie 要不要带 Secure：在 http:// 页面上给 Secure cookie，
+// 浏览器会直接丢掉 —— 那正是「登录了但还是要重输」的另一种成因。
+func requestIsSecure(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+// handleAdminLogin 用管理密码换取一枚会话 cookie。
+//
+// 这是「只输入一次密码」的入口：密码本身仍然只在内存里过一遍，
+// 落盘的是令牌摘要。未设置管理密码时不签发（本机直连已经够用）。
+func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "仅支持 POST", "invalid_request_error")
+		return
+	}
+	if !s.adminSameOrigin(r) {
+		writeErr(w, http.StatusForbidden, "跨站请求被拒绝", "invalid_request_error")
+		return
+	}
+	pw := s.Store.Settings().AdminPassword
+	if pw == "" {
+		writeErr(w, http.StatusBadRequest,
+			"未设置管理密码：本机直连即可访问控制台，无需登录", "invalid_request_error")
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败", "invalid_request_error")
+		return
+	}
+	if !secureEqual(strings.TrimSpace(body.Password), pw) {
+		writeErr(w, http.StatusUnauthorized, "管理密码错误", "invalid_request_error")
+		return
+	}
+	token := s.Store.AddAdminSession()
+	s.persist()
+	setAdminSessionCookie(w, token, requestIsSecure(r))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleAdminLogout 作废当前会话（只影响这一枚 cookie）。
+func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "仅支持 POST", "invalid_request_error")
+		return
+	}
+	if !s.adminSameOrigin(r) {
+		writeErr(w, http.StatusForbidden, "跨站请求被拒绝", "invalid_request_error")
+		return
+	}
+	if c, err := r.Cookie(adminSessionCookie); err == nil {
+		if s.Store.DropAdminSession(c.Value) {
+			s.persist()
+		}
+	}
+	clearAdminSessionCookie(w, requestIsSecure(r))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // adminPasswordFrom 从请求头提取管理密码。
