@@ -43,6 +43,85 @@ func mustReadFile(t *testing.T, path string) []byte {
 	return raw
 }
 
+// TestAdminAuthInfoAnswersBeforeLogin 是这次「显示无需密码但仍要输密码」的回归守卫。
+//
+// 回归背景：serverHasPw 只在 /admin/api/state 的响应里更新，而未登录时
+// 该接口返回 401 —— 响应体到不了前端，锁图标就永远停在初始值「无需密码」，
+// 跟紧接着的「会话失效，请输入管理密码」自相矛盾。
+// 因此必须有一个**不需要鉴权**的接口能如实报告这三种状态。
+func TestAdminAuthInfoAnswersBeforeLogin(t *testing.T) {
+	s := newTestServer(t, 0, 1)
+
+	// 场景一：设了密码、未登录 —— 这是 254 上实际踩到的组合。
+	s.Store.UpdateSettings(func(st *store.Settings) { st.AdminPassword = "s3cret" })
+	info := authInfo(t, s, "127.0.0.1:5555", "")
+	if info["admin_password_set"] != true {
+		t.Error("设了密码却报告 admin_password_set=false —— 这正是那个 bug 的表现")
+	}
+	if info["authed"] != false {
+		t.Error("未登录却报告 authed=true")
+	}
+
+	// 带上有效 cookie 后应报告已登录。
+	token := s.Store.AddAdminSession()
+	info = authInfo(t, s, "203.0.113.7:5555", token)
+	if info["authed"] != true {
+		t.Error("带有效会话 cookie 却报告 authed=false")
+	}
+
+	// 场景二：没设密码 + 本机直连 —— 真的不需要密码。
+	s2 := newTestServer(t, 0, 1)
+	info = authInfo(t, s2, "127.0.0.1:5555", "")
+	if info["admin_password_set"] != false {
+		t.Error("没设密码却报告 admin_password_set=true")
+	}
+	if info["local_direct"] != true || info["authed"] != true {
+		t.Errorf("本机直连 + 无密码应可直接访问，实际 %v", info)
+	}
+
+	// 场景三：没设密码 + 非本机直连 —— 会被 403 挡住，页面必须能说清原因。
+	info = authInfo(t, s2, "203.0.113.7:5555", "")
+	if info["local_direct"] != false || info["authed"] != false {
+		t.Errorf("非本机直连不应报告可访问，实际 %v", info)
+	}
+}
+
+// authInfo 调一次 /admin/api/authinfo 并解析响应。
+func authInfo(t *testing.T, s *Server, addr, token string) map[string]any {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodGet, "/admin/api/authinfo", nil)
+	r.RemoteAddr = addr
+	r.Host = "127.0.0.1:10087"
+	if token != "" {
+		r.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: token})
+	}
+	rec := httptest.NewRecorder()
+	s.handleAdminAuthInfo(rec, r)
+	// 这个接口必须永远可答：未登录时也得是 200，否则前端又拿不到状态。
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authinfo 状态码 = %d，期望 200", rec.Code)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("响应解析失败: %v", err)
+	}
+	return out
+}
+
+// TestAdminAuthInfoLeaksNothing 只能回答布尔状态，不得带出账号、密钥等业务数据。
+func TestAdminAuthInfoLeaksNothing(t *testing.T) {
+	s := newTestServer(t, 1, 1)
+	s.Store.AddKey("k1")
+	s.Store.UpdateSettings(func(st *store.Settings) { st.AdminPassword = "s3cret" })
+
+	info := authInfo(t, s, "203.0.113.7:5555", "")
+	for _, banned := range []string{"accounts", "keys", "settings", "access_key", "admin_password"} {
+		if _, ok := info[banned]; ok {
+			t.Errorf("authinfo 泄露了 %q —— 它是免鉴权接口，只能回答布尔状态", banned)
+		}
+	}
+}
+
 // loginRequest 构造一个带同源 Origin 的登录请求。
 //
 // Origin 与 Host 一致，否则会被 adminSameOrigin 当作跨站请求拒掉 ——

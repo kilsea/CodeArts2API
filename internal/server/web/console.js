@@ -50,6 +50,9 @@
   // authed 表示「服务端已认得这个浏览器」：要么已登录（cookie 有效），
   // 要么根本没设密码（本机直连兜底）。它决定顶栏锁图标显示什么。
   var authed = false;
+  // localDirect 表示这次访问是否算「本机直连」（服务端判定，见 /admin/api/authinfo）。
+  // 只有它和 serverHasPw 一起才能说明「无需密码」到底是不是真的可用。
+  var localDirect = false;
 
   function api(path, opts){
     opts = opts || {};
@@ -1625,6 +1628,34 @@
     panel.classList.remove("open");
     $("#pwToggle").setAttribute("aria-expanded", "false");
   });
+  // authinfo 是**不需要鉴权**的小接口，专门回答「现在该显示什么状态」。
+  //
+  // 它解决的问题：serverHasPw 与 authed 以前只能从 /admin/api/state 的响应里
+  // 得知，而未登录时那个接口是 401 —— 响应体到不了前端，于是页面永远显示
+  // 初始值「无需密码」，与「会话失效，请输入管理密码」的提示自相矛盾。
+  function syncAuthInfo(){
+    return api("/admin/api/authinfo").then(function(info){
+      var changed = false;
+      if (serverHasPw !== !!info.admin_password_set) {
+        serverHasPw = !!info.admin_password_set;
+        changed = true;
+      }
+      if (authed !== !!info.authed) {
+        authed = !!info.authed;
+        changed = true;
+      }
+      if (localDirect !== !!info.local_direct) {
+        localDirect = !!info.local_direct;
+        changed = true;
+      }
+      if (changed) updatePwToggle();
+      return info;
+    }).catch(function(){
+      // authinfo 失败不该阻塞页面：退化成「按未登录处理」，等登录后再纠正。
+      return null;
+    });
+  }
+
   // 更新顶栏锁图标的状态文案
   function updatePwToggle(){
     var btn = $("#pwToggle");
@@ -1632,10 +1663,20 @@
     if (!btn || !txt) return;
     var label, title, on;
     if (!serverHasPw) {
-      // 没设密码：管理接口只靠「本机直连」兜底，不是「未解锁」。
-      label = "无需密码";
-      title = "未设置管理密码：管理接口仅允许本机直连；需要远程访问请到「设置 → 管理密码」配置";
-      on = false;
+      // 没设密码：管理接口只靠「本机直连」兜底。
+      // 直连能用就说「无需密码」，被代理挡下才提示要配密码 ——
+      // 以前无论能不能访问都写「无需密码」，被 403 挡住的远程用户
+      // 只能看到一句自相矛盾的话。
+      if (localDirect) {
+        label = "无需密码";
+        title = "未设置管理密码，本机直连可直接访问管理接口";
+        on = true;
+      } else {
+        label = "需配密码";
+        title = "未设置管理密码，且当前不是本机直连（检测到代理转发或非环回地址）：" +
+                "管理接口会被拒绝。请到「设置 → 管理密码」配置一个，或改用本机访问。";
+        on = false;
+      }
     } else if (authed) {
       label = "已登录";
       title = "已登录（会话保存在本浏览器，关闭后仍然有效；退出登录或改密码即失效）";
@@ -1651,13 +1692,17 @@
 
     var hint = $("#pwModeHint");
     if (hint) {
-      hint.textContent = serverHasPw
-        ? "密码只用于换取登录会话，不会保存在本机；关闭浏览器后再次访问仍然有效，改密码或退出登录即失效。"
-        : "当前没有设置管理密码，管理接口只允许本机直连访问；要远程访问，请到「设置 → 管理密码」设置一个。";
+      if (!serverHasPw) {
+        hint.textContent = localDirect
+          ? "当前没有设置管理密码，本机直连可直接使用；要远程访问，请到「设置 → 管理密码」设置一个。"
+          : "当前没有设置管理密码，且本机直连未生效（检测到代理转发或非环回地址）；请到「设置 → 管理密码」设置一个。";
+      } else {
+        hint.textContent = "密码只用于换取登录会话，不会保存在本机；关闭浏览器后再次访问仍然有效，改密码或退出登录即失效。";
+      }
     }
-    // 已登录时不需要再输密码，把输入框换成「退出登录」。
+    // 没设密码时不需要登录，把输入框整块藏起来，只留一句说明。
     var saveBtn = $("#savePw");
-    if (saveBtn) saveBtn.classList.toggle("hidden", authed);
+    if (saveBtn) saveBtn.classList.toggle("hidden", authed || !serverHasPw);
     var forgetBtn = $("#forgetPw");
     if (forgetBtn) forgetBtn.textContent = authed ? "退出登录" : "取消";
   }
@@ -2086,7 +2131,15 @@
   initialTab = TAB_IDS[initialTab] ? initialTab : "overview";
   activateTab(initialTab, false, true);
   renderEndpoint();
-  refresh();
+  // 先问一次鉴权现状，再拉数据。
+  //
+  // 顺序很重要：serverHasPw 以前只在 /admin/api/state 的响应里更新，
+  // 而未登录时那个接口返回 401、响应根本到不了前端 —— 于是锁图标永远停在
+  // 初始值「无需密码」，和「会话失效，请输入密码」的提示互相打架。
+  // authinfo 不需要鉴权，专门回答这个问题。
+  syncAuthInfo().then(function(){
+    return refresh();
+  });
   refreshUsage();
   setInterval(loadHealth, 20000);
   // 每 5 秒增量刷新一次（只改变化的 DOM，不整页刷新）。

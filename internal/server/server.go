@@ -139,6 +139,10 @@ func (s *Server) Handler() http.Handler {
 	// 两者各自做同源校验，避免跨站替用户登录 / 登出。
 	mux.HandleFunc("/admin/api/login", s.handleAdminLogin)
 	mux.HandleFunc("/admin/api/logout", s.handleAdminLogout)
+	// authinfo 也不套 withAdminAuth：它存在的目的就是让**尚未登录**的页面
+	// 能诚实地知道自己处于什么状态（有没有设密码、本机直连是否生效、
+	// cookie 是否还有效）。只回答这几个布尔值，不泄露任何业务数据。
+	mux.HandleFunc("/admin/api/authinfo", s.handleAdminAuthInfo)
 	mux.HandleFunc("/admin/api/state", s.withAdminAuth(s.handleAdminState))
 	mux.HandleFunc("/admin/api/accounts", s.withAdminAuth(s.handleAdminAccounts))
 	mux.HandleFunc("/admin/api/keys", s.withAdminAuth(s.handleAdminKeys))
@@ -515,6 +519,33 @@ func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	clearAdminSessionCookie(w, requestIsSecure(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleAdminAuthInfo 报告控制台的鉴权现状，供**未登录**的页面使用。
+//
+// 为什么需要它：控制台原本只在 /admin/api/state 的响应里拿到
+// admin_password_set。可没登录时这个接口返回 401，那份响应根本到不了前端，
+// 于是「是否设了密码」永远停在初始值 false，页面显示「无需密码」——
+// 而实际上设了密码、只是没登录。这句话和紧接着的「会话失效，请输入密码」
+// 自相矛盾，会让人以为鉴权坏了。
+//
+// 只回答布尔值，不含账号、密钥或任何业务数据，因此不需要鉴权。
+func (s *Server) handleAdminAuthInfo(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+	hasPw := s.Store.Settings().AdminPassword != ""
+	local := s.localDirect(r)
+	// authed 的含义与 withAdminAuth 保持一致：会不会被放行。
+	authed := false
+	if hasPw {
+		authed = s.validAdminSession(r)
+	} else {
+		authed = local
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"admin_password_set": hasPw,
+		"local_direct":       local,
+		"authed":             authed,
+	})
 }
 
 // adminPasswordFrom 从请求头提取管理密码。
